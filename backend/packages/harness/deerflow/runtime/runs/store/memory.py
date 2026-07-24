@@ -5,6 +5,7 @@ Equivalent to the original RunManager._runs dict behavior.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -14,6 +15,7 @@ from deerflow.runtime.runs.store.base import RunStore
 class MemoryRunStore(RunStore):
     def __init__(self) -> None:
         self._runs: dict[str, dict[str, Any]] = {}
+        self._atomic_lock = asyncio.Lock()
         # Secondary index: thread_id -> insertion-ordered run_id set (a dict is
         # used as an ordered set), maintained in lockstep with ``_runs`` so
         # per-thread queries avoid O(total in-memory runs) full scans. Mirrors
@@ -44,6 +46,7 @@ class MemoryRunStore(RunStore):
         multitask_strategy="reject",
         metadata=None,
         kwargs=None,
+        launch_payload=None,
         error=None,
         stop_reason=None,
         created_at=None,
@@ -61,6 +64,7 @@ class MemoryRunStore(RunStore):
             "multitask_strategy": multitask_strategy,
             "metadata": metadata or {},
             "kwargs": kwargs or {},
+            "launch_payload": launch_payload,
             "error": error,
             "stop_reason": stop_reason,
             "created_at": created_at or now,
@@ -298,78 +302,107 @@ class MemoryRunStore(RunStore):
         model_name: str | None = None,
         metadata: dict[str, Any] | None = None,
         kwargs: dict[str, Any] | None = None,
+        launch_payload: dict[str, Any] | None = None,
         created_at: str | None = None,
         grace_seconds: int = 10,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         from deerflow.runtime.runs.manager import ConflictError
 
-        now = datetime.now(UTC).isoformat()
-        cutoff = datetime.now(UTC) - timedelta(seconds=grace_seconds)
+        async with self._atomic_lock:
+            now = datetime.now(UTC).isoformat()
+            cutoff = datetime.now(UTC) - timedelta(seconds=grace_seconds)
 
-        # For reject: check if any active run exists
-        if multitask_strategy == "reject":
-            for r in self._runs.values():
-                if r["thread_id"] == thread_id and r["status"] in ("pending", "running"):
-                    raise ConflictError(f"Thread {thread_id} already has an active run")
+            if multitask_strategy == "reject":
+                for existing in self._runs.values():
+                    if existing["thread_id"] != thread_id:
+                        continue
+                    if existing["status"] in ("pending", "running"):
+                        raise ConflictError(f"Thread {thread_id} already has an active run")
+                    if existing["status"] == "queued":
+                        raise ConflictError(f"Thread {thread_id} already has queued work")
 
-        # For interrupt/rollback: claim inflight runs.
-        # Two-pass so the memory path mirrors the SQL store's transactional
-        # semantics — if any candidate is a live run owned by another worker
-        # we must raise ConflictError WITHOUT having already mutated earlier
-        # candidates. Mutating inline would leave the store in a half-
-        # interrupted state on raise, diverging from SQL where a raise rolls
-        # the whole transaction back.
-        claimed = []
-        if multitask_strategy in ("interrupt", "rollback"):
-            candidates: list[dict[str, Any]] = []
-            for r in self._runs.values():
-                if r["thread_id"] != thread_id:
+            # Two-pass so this mirrors the SQL transaction: a live peer-owned
+            # candidate rejects the whole operation before any row is mutated.
+            claimed: list[dict[str, Any]] = []
+            if multitask_strategy in ("interrupt", "rollback"):
+                candidates: list[dict[str, Any]] = []
+                for existing in self._runs.values():
+                    if existing["thread_id"] != thread_id:
+                        continue
+                    if existing["status"] not in ("pending", "running"):
+                        continue
+                    existing_lease = existing.get("lease_expires_at")
+                    if existing_lease is not None:
+                        try:
+                            lease_dt = datetime.fromisoformat(existing_lease)
+                            if lease_dt.tzinfo is None:
+                                lease_dt = lease_dt.replace(tzinfo=UTC)
+                            if lease_dt >= cutoff and existing.get("owner_worker_id") != owner_worker_id:
+                                raise ConflictError(f"Thread {thread_id} already has an active run owned by another worker")
+                        except (ValueError, TypeError):
+                            pass
+                    candidates.append(existing)
+                for existing in candidates:
+                    existing["status"] = "interrupted"
+                    existing["error"] = "Cancelled by newer run"
+                    existing["owner_worker_id"] = owner_worker_id
+                    existing["updated_at"] = now
+                    claimed.append(existing)
+
+            queued = multitask_strategy == "enqueue"
+            new_row = {
+                "run_id": run_id,
+                "thread_id": thread_id,
+                "assistant_id": assistant_id,
+                "user_id": user_id,
+                "model_name": model_name,
+                "status": "queued" if queued else "pending",
+                "multitask_strategy": multitask_strategy,
+                "metadata": metadata or {},
+                "kwargs": kwargs or {},
+                "launch_payload": launch_payload,
+                "error": None,
+                "owner_worker_id": None if queued else owner_worker_id,
+                "lease_expires_at": None if queued else lease_expires_at,
+                "created_at": created_at or now,
+                "updated_at": now,
+            }
+            self._runs[run_id] = new_row
+            self._index_run(run_id, thread_id)
+            return new_row, claimed
+
+    async def claim_next_queued(
+        self,
+        *,
+        owner_worker_id: str,
+        lease_expires_at: str | None,
+    ) -> dict[str, Any] | None:
+        async with self._atomic_lock:
+            active_threads = {
+                row["thread_id"]
+                for row in self._runs.values()
+                if row["status"] in ("pending", "running")
+            }
+            queued_rows = sorted(
+                (row for row in self._runs.values() if row["status"] == "queued"),
+                key=lambda row: (row["created_at"], row["run_id"]),
+            )
+            for row in queued_rows:
+                if row["thread_id"] in active_threads:
                     continue
-                if r["status"] not in ("pending", "running"):
-                    continue
-                existing_lease = r.get("lease_expires_at")
-                if existing_lease is not None:
-                    try:
-                        lease_dt = datetime.fromisoformat(existing_lease)
-                        # Treat naive values as UTC — same convention as
-                        # the SQL store and ``coerce_iso``, so the
-                        # comparison against the aware ``cutoff`` does not
-                        # raise ``TypeError``.
-                        if lease_dt.tzinfo is None:
-                            lease_dt = lease_dt.replace(tzinfo=UTC)
-                        if lease_dt >= cutoff and r.get("owner_worker_id") != owner_worker_id:
-                            # Live run owned by another worker — cannot
-                            # interrupt, and the partial unique index would
-                            # reject the INSERT anyway. Surface as ConflictError
-                            # so the caller gets a clean signal. Raise before
-                            # any mutation so the store is left untouched.
-                            raise ConflictError(f"Thread {thread_id} already has an active run owned by another worker")
-                    except (ValueError, TypeError):
-                        pass
-                candidates.append(r)
-            for r in candidates:
-                r["status"] = "interrupted"
-                r["error"] = "Cancelled by newer run"
-                r["owner_worker_id"] = owner_worker_id
-                r["updated_at"] = now
-                claimed.append(r)
+                row["status"] = "pending"
+                row["owner_worker_id"] = owner_worker_id
+                row["lease_expires_at"] = lease_expires_at
+                row["updated_at"] = datetime.now(UTC).isoformat()
+                return row
+            return None
 
-        new_row = {
-            "run_id": run_id,
-            "thread_id": thread_id,
-            "assistant_id": assistant_id,
-            "user_id": user_id,
-            "model_name": model_name,
-            "status": "pending",
-            "multitask_strategy": multitask_strategy,
-            "metadata": metadata or {},
-            "kwargs": kwargs or {},
-            "error": None,
-            "owner_worker_id": owner_worker_id,
-            "lease_expires_at": lease_expires_at,
-            "created_at": created_at or now,
-            "updated_at": now,
-        }
-        self._runs[run_id] = new_row
-        self._index_run(run_id, thread_id)
-        return new_row, claimed
+    async def cancel_queued(self, run_id: str) -> bool:
+        async with self._atomic_lock:
+            row = self._runs.get(run_id)
+            if row is None or row["status"] != "queued":
+                return False
+            row["status"] = "interrupted"
+            row["error"] = "Cancelled while queued"
+            row["updated_at"] = datetime.now(UTC).isoformat()
+            return True

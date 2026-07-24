@@ -8,10 +8,13 @@ frames, and consuming stream bridge events.  Router modules
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
+import os
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
@@ -55,7 +58,10 @@ from deerflow.runtime.checkpoint_mode import (
 from deerflow.runtime.checkpoint_state import graph_state_schema
 from deerflow.runtime.goal import goal_thread_lock
 from deerflow.runtime.runs.naming import resolve_root_run_name
-from deerflow.runtime.secret_context import redact_config_secrets
+from deerflow.runtime.secret_context import (
+    extract_request_secrets,
+    redact_config_secrets,
+)
 from deerflow.runtime.user_context import reset_current_user, set_current_user
 from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY
 
@@ -882,6 +888,261 @@ async def apply_checkpoint_to_run_config(
 # ---------------------------------------------------------------------------
 
 
+_QUEUED_LAUNCH_PAYLOAD_VERSION = 1
+
+
+@dataclass(frozen=True)
+class _PreparedRunLaunch:
+    graph_input: Any
+    config: dict[str, Any]
+    stream_modes: list[str]
+    stream_subgraphs: bool
+    interrupt_before: Any
+    interrupt_after: Any
+
+
+def validate_enqueue_stream_bridge(bridge: StreamBridge) -> None:
+    """Require a shared stream bridge when queued work can move workers."""
+    try:
+        workers = int(os.environ.get("GATEWAY_WORKERS", "1"))
+    except (TypeError, ValueError):
+        workers = 1
+    if workers > 1 and not bridge.supports_cross_process:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "multitask_strategy='enqueue' with multiple Gateway workers "
+                "requires a Redis stream bridge"
+            ),
+        )
+
+
+async def _prepare_run_launch(
+    body: Any,
+    *,
+    thread_id: str,
+    request: Request,
+    owner_user_id: str | None,
+) -> tuple[_PreparedRunLaunch, bool]:
+    is_internal_caller = (
+        getattr(getattr(request, "state", None), "auth_source", None)
+        == AUTH_SOURCE_INTERNAL
+    )
+    command = getattr(body, "command", None)
+    if command and command.get("resume") is not None:
+        graph_input = Command(resume=command["resume"])
+    else:
+        graph_input = normalize_input(
+            body.input,
+            trusted_internal=is_internal_caller,
+        )
+
+    config = build_run_config(
+        thread_id,
+        body.config,
+        body.metadata,
+        assistant_id=body.assistant_id,
+    )
+    await apply_checkpoint_to_run_config(
+        config,
+        body=body,
+        thread_id=thread_id,
+        request=request,
+    )
+    merge_run_context_overrides(
+        config,
+        getattr(body, "context", None),
+        internal=is_internal_caller,
+    )
+    if not is_internal_caller:
+        strip_internal_context_keys(config)
+    internal_owner_user = await resolve_trusted_internal_owner_for_attribution(
+        request,
+        owner_user_id,
+    )
+    inject_authenticated_user_context(
+        config,
+        request,
+        internal_owner_user=internal_owner_user,
+        request_context=getattr(body, "context", None),
+    )
+
+    return (
+        _PreparedRunLaunch(
+            graph_input=graph_input,
+            config=config,
+            stream_modes=normalize_stream_modes(body.stream_mode),
+            stream_subgraphs=bool(body.stream_subgraphs),
+            interrupt_before=body.interrupt_before,
+            interrupt_after=body.interrupt_after,
+        ),
+        is_internal_caller,
+    )
+
+
+def _queued_launch_payload(
+    body: Any,
+    prepared: _PreparedRunLaunch,
+    *,
+    trusted_internal: bool,
+) -> dict[str, Any]:
+    runtime_context = prepared.config.get("context")
+    if isinstance(runtime_context, dict):
+        if extract_request_secrets(runtime_context) or runtime_context.get(
+            "github_token"
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "multitask_strategy='enqueue' cannot persist "
+                    "request-scoped secrets"
+                ),
+            )
+
+    return {
+        "version": _QUEUED_LAUNCH_PAYLOAD_VERSION,
+        "input": copy.deepcopy(body.input),
+        "command": copy.deepcopy(getattr(body, "command", None)),
+        "config": copy.deepcopy(
+            redact_config_secrets(prepared.config)
+        ),
+        "stream_modes": list(prepared.stream_modes),
+        "stream_subgraphs": prepared.stream_subgraphs,
+        "interrupt_before": copy.deepcopy(prepared.interrupt_before),
+        "interrupt_after": copy.deepcopy(prepared.interrupt_after),
+        "trusted_internal": trusted_internal,
+        "on_disconnect": body.on_disconnect,
+    }
+
+
+def _prepared_launch_from_payload(
+    record: RunRecord,
+) -> _PreparedRunLaunch:
+    payload = record.launch_payload
+    if not isinstance(payload, dict):
+        raise ValueError("Queued run has no launch payload")
+    if payload.get("version") != _QUEUED_LAUNCH_PAYLOAD_VERSION:
+        raise ValueError(
+            f"Unsupported queued launch payload version: {payload.get('version')!r}"
+        )
+
+    config = payload.get("config")
+    if not isinstance(config, dict):
+        raise ValueError("Queued run launch config must be an object")
+    command = payload.get("command")
+    if isinstance(command, dict) and command.get("resume") is not None:
+        graph_input = Command(resume=command["resume"])
+    else:
+        graph_input = normalize_input(
+            payload.get("input"),
+            trusted_internal=bool(payload.get("trusted_internal")),
+        )
+
+    record.on_disconnect = (
+        DisconnectMode.continue_
+        if payload.get("on_disconnect") == "continue"
+        else DisconnectMode.cancel
+    )
+    return _PreparedRunLaunch(
+        graph_input=graph_input,
+        config=copy.deepcopy(config),
+        stream_modes=normalize_stream_modes(payload.get("stream_modes")),
+        stream_subgraphs=bool(payload.get("stream_subgraphs")),
+        interrupt_before=payload.get("interrupt_before"),
+        interrupt_after=payload.get("interrupt_after"),
+    )
+
+
+def _launch_run_task(
+    *,
+    bridge: StreamBridge,
+    run_mgr: RunManager,
+    run_ctx: Any,
+    record: RunRecord,
+    prepared: _PreparedRunLaunch,
+) -> None:
+    agent_factory = resolve_agent_factory(record.assistant_id)
+    task = asyncio.create_task(
+        run_agent(
+            bridge,
+            run_mgr,
+            record,
+            ctx=run_ctx,
+            agent_factory=agent_factory,
+            graph_input=prepared.graph_input,
+            config=prepared.config,
+            stream_modes=prepared.stream_modes,
+            stream_subgraphs=prepared.stream_subgraphs,
+            interrupt_before=prepared.interrupt_before,
+            interrupt_after=prepared.interrupt_after,
+        )
+    )
+    record.task = task
+
+
+async def launch_queued_run(
+    record: RunRecord,
+    *,
+    app: Any,
+) -> None:
+    """Reconstruct and launch a claimed queued run on this Gateway worker."""
+    bridge: StreamBridge = app.state.stream_bridge
+    run_mgr: RunManager = app.state.run_manager
+    request = SimpleNamespace(app=app)
+    run_ctx = get_run_context(request)
+    owner_context_token = (
+        set_current_user(SimpleNamespace(id=record.user_id))
+        if record.user_id
+        else None
+    )
+    try:
+        prepared = _prepared_launch_from_payload(record)
+        thread_store = getattr(app.state, "thread_store", None)
+        if thread_store is not None:
+            try:
+                await thread_store.update_status(
+                    record.thread_id,
+                    "running",
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to mark queued thread %s running",
+                    sanitize_log_param(record.thread_id),
+                    exc_info=True,
+                )
+        _launch_run_task(
+            bridge=bridge,
+            run_mgr=run_mgr,
+            run_ctx=run_ctx,
+            record=record,
+            prepared=prepared,
+        )
+    except Exception as exc:
+        try:
+            await bridge.publish(
+                record.run_id,
+                "error",
+                {
+                    "message": str(exc),
+                    "name": type(exc).__name__,
+                },
+            )
+            await bridge.publish_end(record.run_id)
+            asyncio.create_task(
+                bridge.cleanup(record.run_id, delay=60)
+            )
+        except Exception:
+            logger.warning(
+                "Failed to close stream for queued run %s launch failure",
+                record.run_id,
+                exc_info=True,
+            )
+        raise
+    finally:
+        if owner_context_token is not None:
+            reset_current_user(owner_context_token)
+
+
 async def start_run(
     body: Any,
     thread_id: str,
@@ -904,6 +1165,8 @@ async def start_run(
     run_ctx = get_run_context(request)
 
     disconnect = DisconnectMode.cancel if body.on_disconnect == "cancel" else DisconnectMode.continue_
+    if body.multitask_strategy == "enqueue":
+        validate_enqueue_stream_bridge(bridge)
 
     body_context = getattr(body, "context", None) or {}
     model_name = body_context.get("model_name")
@@ -948,6 +1211,21 @@ async def start_run(
 
     owner_context_token = set_current_user(SimpleNamespace(id=owner_user_id)) if owner_user_id else None
     try:
+        prepared, is_internal_caller = await _prepare_run_launch(
+            body,
+            thread_id=thread_id,
+            request=request,
+            owner_user_id=owner_user_id,
+        )
+        launch_payload = (
+            _queued_launch_payload(
+                body,
+                prepared,
+                trusted_internal=is_internal_caller,
+            )
+            if body.multitask_strategy == "enqueue"
+            else None
+        )
         try:
             async with goal_thread_lock(thread_id):
                 record = await run_mgr.create_or_reject(
@@ -960,6 +1238,7 @@ async def start_run(
                     # request-scoped secret (#3861) must not ride along. The live
                     # config built below keeps the secrets for the actual run.
                     kwargs={"input": body.input, "config": redact_config_secrets(body.config)},
+                    launch_payload=launch_payload,
                     multitask_strategy=body.multitask_strategy,
                     model_name=model_name,
                     user_id=owner_user_id,
@@ -991,55 +1270,16 @@ async def start_run(
         except Exception:
             logger.warning("Failed to upsert thread_meta for %s (non-fatal)", sanitize_log_param(thread_id))
 
-        agent_factory = resolve_agent_factory(body.assistant_id)
-        is_internal_caller = getattr(getattr(request, "state", None), "auth_source", None) == AUTH_SOURCE_INTERNAL
-        command = getattr(body, "command", None)
-        if command and command.get("resume") is not None:
-            graph_input = Command(resume=command["resume"])
-        else:
-            graph_input = normalize_input(body.input, trusted_internal=is_internal_caller)
-        config = build_run_config(thread_id, body.config, body.metadata, assistant_id=body.assistant_id)
-        await apply_checkpoint_to_run_config(config, body=body, thread_id=thread_id, request=request)
+        if record.status == RunStatus.queued:
+            return record
 
-        # Merge DeerFlow-specific context overrides into both ``configurable`` and ``context``.
-        # The ``context`` field is a custom extension for the langgraph-compat layer
-        # that carries agent configuration (model_name, thinking_enabled, etc.).
-        # Only agent-relevant keys are forwarded; unknown keys (e.g. thread_id) are ignored.
-        merge_run_context_overrides(config, getattr(body, "context", None), internal=is_internal_caller)
-        if not is_internal_caller:
-            # ``body.config`` is free-form and copied verbatim by
-            # ``build_run_config``; scrub internal-only keys smuggled there.
-            strip_internal_context_keys(config)
-        internal_owner_user = await resolve_trusted_internal_owner_for_attribution(request, owner_user_id)
-        inject_authenticated_user_context(
-            config,
-            request,
-            internal_owner_user=internal_owner_user,
-            request_context=getattr(body, "context", None),
+        _launch_run_task(
+            bridge=bridge,
+            run_mgr=run_mgr,
+            run_ctx=run_ctx,
+            record=record,
+            prepared=prepared,
         )
-
-        stream_modes = normalize_stream_modes(body.stream_mode)
-
-        task = asyncio.create_task(
-            run_agent(
-                bridge,
-                run_mgr,
-                record,
-                ctx=run_ctx,
-                agent_factory=agent_factory,
-                graph_input=graph_input,
-                config=config,
-                stream_modes=stream_modes,
-                stream_subgraphs=body.stream_subgraphs,
-                interrupt_before=body.interrupt_before,
-                interrupt_after=body.interrupt_after,
-            )
-        )
-        record.task = task
-
-        # Title sync is handled by worker.py's finally block which reads the
-        # title from the checkpoint and calls thread_store.update_display_name
-        # after the run completes.
 
         return record
     finally:
@@ -1102,6 +1342,29 @@ async def launch_scheduled_thread_run(
     return {"run_id": record.run_id, "thread_id": record.thread_id}
 
 
+async def _cancel_disconnected_run(
+    bridge: StreamBridge,
+    record: RunRecord,
+    run_mgr: RunManager,
+) -> None:
+    current = await run_mgr.get(record.run_id) or record
+    if current.on_disconnect != DisconnectMode.cancel:
+        return
+    if current.status == RunStatus.queued:
+        outcome = await run_mgr.cancel(current.run_id)
+        if outcome == CancelOutcome.cancelled:
+            await bridge.publish_end(current.run_id)
+            asyncio.create_task(
+                bridge.cleanup(current.run_id, delay=60)
+            )
+        return
+    if (
+        not current.store_only
+        and current.status in (RunStatus.pending, RunStatus.running)
+    ):
+        await run_mgr.cancel(current.run_id)
+
+
 async def sse_consumer(
     bridge: StreamBridge,
     record: RunRecord,
@@ -1138,13 +1401,7 @@ async def sse_consumer(
             yield format_sse(entry.event, entry.data, event_id=entry.id or None)
 
     finally:
-        # store_only records are cross-worker runs hydrated from the RunStore; this
-        # worker holds no in-memory task/abort state for them, so run_mgr.cancel()
-        # cannot stop the task (it would 409). Skip on_disconnect cancellation for
-        # those and only act on runs this worker actually owns.
-        if not record.store_only and record.status in (RunStatus.pending, RunStatus.running):
-            if record.on_disconnect == DisconnectMode.cancel:
-                await run_mgr.cancel(record.run_id)
+        await _cancel_disconnected_run(bridge, record, run_mgr)
 
 
 async def wait_for_run_completion(
@@ -1196,6 +1453,5 @@ async def wait_for_run_completion(
             # Heartbeats and regular events: keep waiting for END_SENTINEL.
         return completed
     finally:
-        if not completed and record.status in (RunStatus.pending, RunStatus.running):
-            if record.on_disconnect == DisconnectMode.cancel:
-                await run_mgr.cancel(record.run_id)
+        if not completed:
+            await _cancel_disconnected_run(bridge, record, run_mgr)

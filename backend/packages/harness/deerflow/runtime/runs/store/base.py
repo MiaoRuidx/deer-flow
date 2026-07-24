@@ -28,6 +28,7 @@ class RunStore(abc.ABC):
         multitask_strategy: str = "reject",
         metadata: dict[str, Any] | None = None,
         kwargs: dict[str, Any] | None = None,
+        launch_payload: dict[str, Any] | None = None,
         error: str | None = None,
         stop_reason: str | None = None,
         created_at: str | None = None,
@@ -227,6 +228,7 @@ class RunStore(abc.ABC):
         model_name: str | None = None,
         metadata: dict[str, Any] | None = None,
         kwargs: dict[str, Any] | None = None,
+        launch_payload: dict[str, Any] | None = None,
         created_at: str | None = None,
         grace_seconds: int = 10,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -236,3 +238,16 @@ class RunStore(abc.ABC):
         Raises ``IntegrityError`` on conflict for ``reject`` strategy.
         """
         pass
+
+    async def claim_next_queued(
+        self,
+        *,
+        owner_worker_id: str,
+        lease_expires_at: str | None,
+    ) -> dict[str, Any] | None:
+        """Atomically promote one eligible FIFO queue head to ``pending``."""
+        raise NotImplementedError
+
+    async def cancel_queued(self, run_id: str) -> bool:
+        """Atomically transition a still-queued run to ``interrupted``."""
+        raise NotImplementedError

@@ -600,6 +600,12 @@ async def cancel_run(
     # Success paths — the run was either cancelled locally or taken over
     # from a dead worker.
     if outcome in (CancelOutcome.cancelled, CancelOutcome.taken_over):
+        if outcome == CancelOutcome.cancelled and record.status == RunStatus.queued:
+            current = await run_mgr.get(run_id)
+            if current is None or current.task is None:
+                bridge = get_stream_bridge(request)
+                await bridge.publish_end(run_id)
+                asyncio.create_task(bridge.cleanup(run_id, delay=60))
         if wait and record.task is not None:
             try:
                 await record.task

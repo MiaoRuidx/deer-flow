@@ -6,6 +6,7 @@ from enum import StrEnum
 class RunStatus(StrEnum):
     """Lifecycle status of a single run."""
 
+    queued = "queued"
     pending = "pending"
     running = "running"
     success = "success"

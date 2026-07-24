@@ -157,6 +157,7 @@ class RunRecord:
     multitask_strategy: str = "reject"
     metadata: dict = field(default_factory=dict)
     kwargs: dict = field(default_factory=dict)
+    launch_payload: dict[str, Any] | None = field(default=None, repr=False)
     user_id: str | None = None
     created_at: str = ""
     updated_at: str = ""
@@ -182,6 +183,9 @@ class RunRecord:
     owner_worker_id: str | None = None
     lease_expires_at: str | None = None
     stop_reason: str | None = None
+
+
+QueuedRunLauncher = Callable[[RunRecord], Awaitable[None]]
 
 
 class RunManager:
@@ -213,6 +217,9 @@ class RunManager:
         self._run_ownership_config = run_ownership_config
         self._heartbeat_task: asyncio.Task | None = None
         self._heartbeat_stop: asyncio.Event | None = None
+        self._queue_dispatcher_task: asyncio.Task | None = None
+        self._queue_dispatcher_stop: asyncio.Event | None = None
+        self._queue_dispatcher_wakeup: asyncio.Event | None = None
 
     def _index_run_locked(self, record: RunRecord) -> None:
         """Register *record* in the thread index. Caller must hold ``self._lock``."""
@@ -253,6 +260,7 @@ class RunManager:
             "multitask_strategy": record.multitask_strategy,
             "metadata": record.metadata or {},
             "kwargs": record.kwargs or {},
+            "launch_payload": record.launch_payload,
             "error": error if error is not None else record.error,
             "created_at": record.created_at,
             "model_name": record.model_name,
@@ -382,15 +390,26 @@ class RunManager:
         NULL status/on_disconnect columns (e.g. from rows written before those
         columns were added) default to ``pending`` and ``cancel`` respectively.
         """
+        launch_payload = row.get("launch_payload")
+        persisted_disconnect = (
+            launch_payload.get("on_disconnect")
+            if isinstance(launch_payload, dict)
+            else None
+        )
         return RunRecord(
             run_id=row["run_id"],
             thread_id=row["thread_id"],
             assistant_id=row.get("assistant_id"),
             status=RunStatus(row.get("status") or RunStatus.pending.value),
-            on_disconnect=DisconnectMode(row.get("on_disconnect") or DisconnectMode.cancel.value),
+            on_disconnect=DisconnectMode(
+                row.get("on_disconnect")
+                or persisted_disconnect
+                or DisconnectMode.cancel.value
+            ),
             multitask_strategy=row.get("multitask_strategy") or "reject",
             metadata=row.get("metadata") or {},
             kwargs=row.get("kwargs") or {},
+            launch_payload=launch_payload,
             created_at=row.get("created_at") or "",
             updated_at=row.get("updated_at") or "",
             user_id=row.get("user_id"),
@@ -476,6 +495,7 @@ class RunManager:
         on_disconnect: DisconnectMode = DisconnectMode.cancel,
         metadata: dict | None = None,
         kwargs: dict | None = None,
+        launch_payload: dict[str, Any] | None = None,
         multitask_strategy: str = "reject",
         user_id: str | None = None,
     ) -> RunRecord:
@@ -500,6 +520,7 @@ class RunManager:
             multitask_strategy=multitask_strategy,
             metadata=metadata or {},
             kwargs=kwargs or {},
+            launch_payload=launch_payload,
             user_id=user_id,
             created_at=now,
             updated_at=now,
@@ -674,6 +695,12 @@ class RunManager:
             if stop_reason is not None:
                 record.stop_reason = stop_reason
         await self._persist_status(record, status, error=error, stop_reason=stop_reason)
+        if status not in (
+            RunStatus.queued,
+            RunStatus.pending,
+            RunStatus.running,
+        ):
+            self.wake_queue_dispatcher()
         logger.info("Run %s -> %s", run_id, status.value)
 
     async def set_finalizing(self, run_id: str, finalizing: bool) -> None:
@@ -792,25 +819,44 @@ class RunManager:
         # ------------------------------------------------------------------
         # Local path — this worker owns the run in-memory.
         # ------------------------------------------------------------------
+        local_queued = False
         async with self._lock:
             record = self._runs.get(run_id)
             if record is not None:
                 if record.status == RunStatus.interrupted:
                     return CancelOutcome.cancelled  # idempotent
-                if record.status not in (RunStatus.pending, RunStatus.running):
+                if record.status == RunStatus.queued:
+                    local_queued = True
+                    record.status = RunStatus.interrupted
+                    record.error = "Cancelled while queued"
+                    record.updated_at = _now_iso()
+                elif record.status not in (RunStatus.pending, RunStatus.running):
                     return CancelOutcome.not_cancellable
-                record.abort_action = action
-                record.abort_event.set()
-                task_active = record.task is not None and not record.task.done()
-                record.finalizing = task_active
-                if task_active:
-                    record.task.cancel()
-                record.status = RunStatus.interrupted
-                record.updated_at = _now_iso()
+                else:
+                    record.abort_action = action
+                    record.abort_event.set()
+                    task_active = record.task is not None and not record.task.done()
+                    record.finalizing = task_active
+                    if task_active:
+                        record.task.cancel()
+                    record.status = RunStatus.interrupted
+                    record.updated_at = _now_iso()
 
         # Persist outside the lock so store calls don't block other mutations.
         if record is not None:
-            persisted = await self._persist_status(record, RunStatus.interrupted)
+            if local_queued and self._store is not None:
+                persisted = await self._call_store_with_retry(
+                    "cancel_queued",
+                    run_id,
+                    lambda: self._store.cancel_queued(run_id),
+                )
+            elif local_queued:
+                persisted = True
+            else:
+                persisted = await self._persist_status(
+                    record,
+                    RunStatus.interrupted,
+                )
             if not persisted and self._store is not None:
                 # ``_persist_status`` already fetched ``existing`` internally;
                 # re-check the store to see if a peer takeover flipped the
@@ -830,6 +876,7 @@ class RunManager:
                     # authoritative source for subsequent reads.
                     logger.info("Run %s local cancel superseded by peer takeover", run_id)
                     return CancelOutcome.taken_over
+            self.wake_queue_dispatcher()
             logger.info("Run %s cancelled (action=%s)", run_id, action)
             return CancelOutcome.cancelled
 
@@ -837,11 +884,25 @@ class RunManager:
         # Non-local path — no in-memory record, must consult the store.
         # ------------------------------------------------------------------
 
-        if not self.heartbeat_enabled:
-            return CancelOutcome.not_active_locally
-
         if self._store is None:
             return CancelOutcome.unknown
+
+        try:
+            cancelled_queued = await self._call_store_with_retry(
+                "cancel_queued",
+                run_id,
+                lambda: self._store.cancel_queued(run_id),
+            )
+        except Exception:
+            logger.warning(
+                "Failed to cancel queued run %s",
+                run_id,
+                exc_info=True,
+            )
+            cancelled_queued = False
+        if cancelled_queued:
+            self.wake_queue_dispatcher()
+            return CancelOutcome.cancelled
 
         try:
             row = await self._store.get(run_id)
@@ -853,6 +914,15 @@ class RunManager:
             return CancelOutcome.unknown
 
         store_status = row.get("status")
+        if (
+            row.get("multitask_strategy") == "enqueue"
+            and store_status == "interrupted"
+        ):
+            return CancelOutcome.cancelled
+
+        if not self.heartbeat_enabled:
+            return CancelOutcome.not_active_locally
+
         if store_status not in ("pending", "running"):
             return CancelOutcome.not_cancellable
 
@@ -925,15 +995,17 @@ class RunManager:
         on_disconnect: DisconnectMode = DisconnectMode.cancel,
         metadata: dict | None = None,
         kwargs: dict | None = None,
+        launch_payload: dict[str, Any] | None = None,
         multitask_strategy: str = "reject",
         model_name: str | None = None,
         user_id: str | None = None,
     ) -> RunRecord:
         """Atomically check for inflight runs and create a new one.
 
-        For ``reject`` strategy, raises ``ConflictError`` if thread
-        already has a pending/running run.  For ``interrupt``/``rollback``,
-        cancels inflight runs before creating.
+        For ``reject`` strategy, raises ``ConflictError`` if the thread
+        already has an active or queued run. For ``interrupt``/``rollback``,
+        cancels inflight runs before creating. For ``enqueue``, persists a
+        durable queued row for the dispatcher.
 
         Lock ordering invariant: the local ``self._lock`` is held across
         the local check, the store insert, and the local register, so the
@@ -946,10 +1018,11 @@ class RunManager:
         run_id = str(uuid.uuid4())
         now = _now_iso()
 
-        _supported_strategies = ("reject", "interrupt", "rollback")
+        _supported_strategies = ("reject", "interrupt", "rollback", "enqueue")
         if multitask_strategy not in _supported_strategies:
             raise UnsupportedStrategyError(f"Multitask strategy '{multitask_strategy}' is not yet supported. Supported strategies: {', '.join(_supported_strategies)}")
 
+        enqueue = multitask_strategy == "enqueue"
         lease_expires_at = self._compute_lease_expires_at()
         grace_seconds = self._run_ownership_config.grace_seconds if self._run_ownership_config else 10
 
@@ -958,26 +1031,30 @@ class RunManager:
             run_id=run_id,
             thread_id=thread_id,
             assistant_id=assistant_id,
-            status=RunStatus.pending,
+            status=RunStatus.queued if enqueue else RunStatus.pending,
             on_disconnect=on_disconnect,
             multitask_strategy=multitask_strategy,
             metadata=metadata or {},
             kwargs=kwargs or {},
+            launch_payload=launch_payload,
             user_id=user_id,
             created_at=now,
             updated_at=now,
             model_name=model_name,
-            owner_worker_id=self._worker_id,
-            lease_expires_at=lease_expires_at,
+            owner_worker_id=None if enqueue else self._worker_id,
+            lease_expires_at=None if enqueue else lease_expires_at,
         )
 
         async with self._lock:
             # 1) Local inflight check (same-worker guard; cross-worker is the
             #    store's partial unique index below).
             local_inflight = [r for r in self._thread_records_locked(thread_id) if r.status in (RunStatus.pending, RunStatus.running) or r.finalizing]
+            local_queued = [r for r in self._thread_records_locked(thread_id) if r.status == RunStatus.queued]
 
             if multitask_strategy == "reject" and local_inflight:
                 raise ConflictError(f"Thread {thread_id} already has an active run")
+            if multitask_strategy == "reject" and local_queued:
+                raise ConflictError(f"Thread {thread_id} already has queued work")
 
             if multitask_strategy in ("interrupt", "rollback") and local_inflight:
                 logger.info(
@@ -990,25 +1067,28 @@ class RunManager:
             # 2) Persist to store while still holding the local lock. The
             #    store is the source of truth for cross-process atomicity.
             if self._store is not None:
-                if multitask_strategy == "reject":
+                new_row: dict[str, Any]
+                create_kwargs = {
+                    "run_id": run_id,
+                    "thread_id": thread_id,
+                    "owner_worker_id": self._worker_id,
+                    "lease_expires_at": lease_expires_at,
+                    "multitask_strategy": multitask_strategy,
+                    "assistant_id": assistant_id,
+                    "user_id": user_id,
+                    "model_name": model_name,
+                    "metadata": metadata,
+                    "kwargs": kwargs,
+                    "launch_payload": launch_payload,
+                    "created_at": now,
+                    "grace_seconds": grace_seconds,
+                }
+                if multitask_strategy in ("reject", "enqueue"):
                     try:
-                        await self._call_store_with_retry(
+                        new_row, _ = await self._call_store_with_retry(
                             "create_run_atomic",
                             run_id,
-                            lambda: self._store.create_run_atomic(
-                                run_id=run_id,
-                                thread_id=thread_id,
-                                owner_worker_id=self._worker_id,
-                                lease_expires_at=lease_expires_at,
-                                multitask_strategy="reject",
-                                assistant_id=assistant_id,
-                                user_id=user_id,
-                                model_name=model_name,
-                                metadata=metadata,
-                                kwargs=kwargs,
-                                created_at=now,
-                                grace_seconds=grace_seconds,
-                            ),
+                            lambda: self._store.create_run_atomic(**create_kwargs),
                         )
                     except ConflictError:
                         raise
@@ -1023,23 +1103,10 @@ class RunManager:
                     max_retries = 3
                     for attempt in range(max_retries):
                         try:
-                            await self._call_store_with_retry(
+                            new_row, _ = await self._call_store_with_retry(
                                 "create_run_atomic",
                                 run_id,
-                                lambda: self._store.create_run_atomic(
-                                    run_id=run_id,
-                                    thread_id=thread_id,
-                                    owner_worker_id=self._worker_id,
-                                    lease_expires_at=lease_expires_at,
-                                    multitask_strategy=multitask_strategy,
-                                    assistant_id=assistant_id,
-                                    user_id=user_id,
-                                    model_name=model_name,
-                                    metadata=metadata,
-                                    kwargs=kwargs,
-                                    created_at=now,
-                                    grace_seconds=grace_seconds,
-                                ),
+                                lambda: self._store.create_run_atomic(**create_kwargs),
                             )
                             break
                         except Exception as exc:
@@ -1057,9 +1124,19 @@ class RunManager:
                     # rows as interrupted in the same transaction; no extra
                     # store write is needed for them.
 
-            # 3) Only now safe to register locally — store insert succeeded.
-            self._runs[run_id] = record
-            self._index_run_locked(record)
+                record.status = RunStatus(new_row["status"])
+                record.owner_worker_id = new_row.get("owner_worker_id")
+                record.lease_expires_at = new_row.get("lease_expires_at")
+
+            # Queued rows are deliberately not cached by the accepting worker:
+            # another worker may claim them, and local records take precedence
+            # over store hydration. Keeping one here would make GET return stale
+            # "queued" state until cleanup.
+            if self._store is not None and record.status == RunStatus.queued:
+                record.store_only = True
+            else:
+                self._runs[run_id] = record
+                self._index_run_locked(record)
 
             # 4) Cancel local in-memory inflight (interrupt/rollback). The
             #    store-side counterparts were already cancelled in step 2.
@@ -1082,8 +1159,147 @@ class RunManager:
         for interrupted_record in interrupted_records:
             await self._persist_status(interrupted_record, RunStatus.interrupted)
 
+        if enqueue:
+            self.wake_queue_dispatcher()
         logger.info("Run created: run_id=%s thread_id=%s", run_id, thread_id)
         return record
+
+    def wake_queue_dispatcher(self) -> None:
+        """Wake the local queue dispatcher after admission or completion."""
+        if self._queue_dispatcher_wakeup is not None:
+            self._queue_dispatcher_wakeup.set()
+
+    async def claim_next_queued(self) -> RunRecord | None:
+        """Atomically claim one eligible queued run for this worker."""
+        lease_expires_at = self._compute_lease_expires_at()
+        if self._store is not None:
+            row = await self._call_store_with_retry(
+                "claim_next_queued",
+                "*",
+                lambda: self._store.claim_next_queued(
+                    owner_worker_id=self._worker_id,
+                    lease_expires_at=lease_expires_at,
+                ),
+            )
+            if row is None:
+                return None
+            record = self._record_from_store(row)
+            record.store_only = False
+            async with self._lock:
+                self._runs[record.run_id] = record
+                self._index_run_locked(record)
+            return record
+
+        async with self._lock:
+            queued_records = sorted(
+                (
+                    record
+                    for record in self._runs.values()
+                    if record.status == RunStatus.queued
+                ),
+                key=lambda record: (record.created_at, record.run_id),
+            )
+            active_threads = {
+                record.thread_id
+                for record in self._runs.values()
+                if record.status in (RunStatus.pending, RunStatus.running)
+                or record.finalizing
+            }
+            for record in queued_records:
+                if record.thread_id in active_threads:
+                    continue
+                record.status = RunStatus.pending
+                record.owner_worker_id = self._worker_id
+                record.lease_expires_at = lease_expires_at
+                record.updated_at = _now_iso()
+                return record
+        return None
+
+    async def start_queue_dispatcher(
+        self,
+        launcher: QueuedRunLauncher,
+        *,
+        poll_interval: float = 1.0,
+    ) -> None:
+        """Start the durable queued-run dispatcher."""
+        if (
+            self._queue_dispatcher_task is not None
+            and not self._queue_dispatcher_task.done()
+        ):
+            return
+        self._queue_dispatcher_stop = asyncio.Event()
+        self._queue_dispatcher_wakeup = asyncio.Event()
+        self._queue_dispatcher_wakeup.set()
+        task = asyncio.create_task(
+            self._queue_dispatcher_loop(
+                launcher,
+                poll_interval=max(0.01, poll_interval),
+            )
+        )
+        task.set_name("deerflow-run-queue-dispatcher")
+        self._queue_dispatcher_task = task
+        logger.info("Run queue dispatcher started for worker %s", self._worker_id)
+
+    async def stop_queue_dispatcher(self) -> None:
+        """Stop claiming queued work while leaving unclaimed rows durable."""
+        if self._queue_dispatcher_stop is not None:
+            self._queue_dispatcher_stop.set()
+        if self._queue_dispatcher_wakeup is not None:
+            self._queue_dispatcher_wakeup.set()
+        task = self._queue_dispatcher_task
+        if task is not None and not task.done():
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        self._queue_dispatcher_task = None
+        self._queue_dispatcher_stop = None
+        self._queue_dispatcher_wakeup = None
+        logger.info("Run queue dispatcher stopped for worker %s", self._worker_id)
+
+    async def _queue_dispatcher_loop(
+        self,
+        launcher: QueuedRunLauncher,
+        *,
+        poll_interval: float,
+    ) -> None:
+        stop = self._queue_dispatcher_stop
+        wakeup = self._queue_dispatcher_wakeup
+        if stop is None or wakeup is None:
+            return
+
+        while not stop.is_set():
+            try:
+                record = await self.claim_next_queued()
+            except Exception:
+                logger.warning("Failed to claim queued run", exc_info=True)
+                record = None
+
+            if record is not None:
+                try:
+                    await launcher(record)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    error = f"Failed to launch queued run: {exc}"
+                    logger.exception(
+                        "Failed to launch queued run %s",
+                        record.run_id,
+                    )
+                    await self.set_status(
+                        record.run_id,
+                        RunStatus.error,
+                        error=error,
+                    )
+                continue
+
+            wakeup.clear()
+            if stop.is_set():
+                break
+            try:
+                await asyncio.wait_for(wakeup.wait(), timeout=poll_interval)
+            except TimeoutError:
+                pass
 
     async def reconcile_orphaned_inflight_runs(
         self,
@@ -1365,6 +1581,7 @@ class RunManager:
         ``app.gateway.app._SHUTDOWN_HOOK_TIMEOUT_SECONDS``. Runs still active
         after ``timeout`` are logged and may still race teardown.
         """
+        await self.stop_queue_dispatcher()
         await self.stop_heartbeat()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout

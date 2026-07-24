@@ -11,8 +11,10 @@ import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import and_, exists, or_, select, update
+from sqlalchemy.exc import IntegrityError as SAIntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import aliased
 
 from deerflow.persistence.run.model import RunRow
 from deerflow.runtime.runs.store.base import RunStore
@@ -74,6 +76,7 @@ class RunRepository(RunStore):
         # Remap JSON columns to match RunStore interface
         d["metadata"] = d.pop("metadata_json", {})
         d["kwargs"] = d.pop("kwargs_json", {})
+        d["launch_payload"] = d.pop("launch_payload_json", None)
         # Convert datetime to ISO string for consistency with MemoryRunStore.
         # SQLite drops tzinfo on read despite ``DateTime(timezone=True)`` —
         # ``coerce_iso`` normalizes naive datetimes as UTC.
@@ -95,6 +98,7 @@ class RunRepository(RunStore):
         multitask_strategy="reject",
         metadata=None,
         kwargs=None,
+        launch_payload=None,
         error=None,
         stop_reason: str | None = None,
         created_at=None,
@@ -121,6 +125,7 @@ class RunRepository(RunStore):
             "multitask_strategy": multitask_strategy,
             "metadata_json": self._safe_json(metadata) or {},
             "kwargs_json": self._safe_json(kwargs) or {},
+            "launch_payload_json": self._safe_json(launch_payload),
             "error": error,
             "stop_reason": stop_reason,
             "follow_up_to_run_id": follow_up_to_run_id,
@@ -515,6 +520,7 @@ class RunRepository(RunStore):
         model_name: str | None = None,
         metadata: dict[str, Any] | None = None,
         kwargs: dict[str, Any] | None = None,
+        launch_payload: dict[str, Any] | None = None,
         created_at: str | None = None,
         grace_seconds: int = 10,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -539,23 +545,37 @@ class RunRepository(RunStore):
         lease_dt = datetime.fromisoformat(lease_expires_at) if lease_expires_at else None
         cutoff = now - timedelta(seconds=grace_seconds)
 
+        queued = multitask_strategy == "enqueue"
         values = {
             "thread_id": thread_id,
             "assistant_id": assistant_id,
             "user_id": resolved_user_id,
             "model_name": self._normalize_model_name(model_name),
-            "status": "pending",
+            "status": "queued" if queued else "pending",
             "multitask_strategy": multitask_strategy,
             "metadata_json": self._safe_json(metadata) or {},
             "kwargs_json": self._safe_json(kwargs) or {},
-            "owner_worker_id": owner_worker_id,
-            "lease_expires_at": lease_dt,
+            "launch_payload_json": self._safe_json(launch_payload),
+            "owner_worker_id": None if queued else owner_worker_id,
+            "lease_expires_at": None if queued else lease_dt,
             "created_at": created,
             "updated_at": now,
         }
 
         async with self._sf() as session:
             claimed: list[dict[str, Any]] = []
+
+            if multitask_strategy == "reject":
+                queued_result = await session.execute(
+                    select(RunRow.run_id)
+                    .where(
+                        RunRow.thread_id == thread_id,
+                        RunRow.status == "queued",
+                    )
+                    .limit(1)
+                )
+                if queued_result.scalar_one_or_none() is not None:
+                    raise ConflictError(f"Thread {thread_id} already has queued work")
 
             if multitask_strategy in ("interrupt", "rollback"):
                 stmt = (
@@ -598,3 +618,106 @@ class RunRepository(RunStore):
 
             new_row = await session.get(RunRow, run_id)
             return self._row_to_dict(new_row), claimed
+
+    async def claim_next_queued(
+        self,
+        *,
+        owner_worker_id: str,
+        lease_expires_at: str | None,
+    ) -> dict[str, Any] | None:
+        queued = aliased(RunRow)
+        older = aliased(RunRow)
+        active = aliased(RunRow)
+        older_in_thread = exists(
+            select(1).where(
+                older.thread_id == queued.thread_id,
+                older.status == "queued",
+                or_(
+                    older.created_at < queued.created_at,
+                    and_(
+                        older.created_at == queued.created_at,
+                        older.run_id < queued.run_id,
+                    ),
+                ),
+            )
+        )
+        active_in_thread = exists(
+            select(1).where(
+                active.thread_id == queued.thread_id,
+                active.status.in_(("pending", "running")),
+            )
+        )
+        candidate_stmt = (
+            select(queued)
+            .where(
+                queued.status == "queued",
+                ~older_in_thread,
+                ~active_in_thread,
+            )
+            .order_by(queued.created_at.asc(), queued.run_id.asc())
+            .limit(1)
+            .with_for_update(skip_locked=True)
+        )
+        lease_dt = (
+            datetime.fromisoformat(lease_expires_at)
+            if lease_expires_at
+            else None
+        )
+
+        async with self._sf() as session:
+            candidate_result = await session.execute(candidate_stmt)
+            candidate = candidate_result.scalar_one_or_none()
+            if candidate is None:
+                return None
+            candidate_run_id = candidate.run_id
+            candidate_thread_id = candidate.thread_id
+
+            active_at_claim = aliased(RunRow)
+            still_idle = ~exists(
+                select(1).where(
+                    active_at_claim.thread_id == candidate_thread_id,
+                    active_at_claim.status.in_(("pending", "running")),
+                )
+            )
+            try:
+                result = await session.execute(
+                    update(RunRow)
+                    .where(
+                        RunRow.run_id == candidate_run_id,
+                        RunRow.status == "queued",
+                        still_idle,
+                    )
+                    .values(
+                        status="pending",
+                        owner_worker_id=owner_worker_id,
+                        lease_expires_at=lease_dt,
+                        updated_at=datetime.now(UTC),
+                    )
+                )
+                if result.rowcount == 0:
+                    await session.rollback()
+                    return None
+                await session.commit()
+            except SAIntegrityError:
+                await session.rollback()
+                return None
+
+            claimed = await session.get(RunRow, candidate_run_id)
+            return self._row_to_dict(claimed)
+
+    async def cancel_queued(self, run_id: str) -> bool:
+        async with self._sf() as session:
+            result = await session.execute(
+                update(RunRow)
+                .where(
+                    RunRow.run_id == run_id,
+                    RunRow.status == "queued",
+                )
+                .values(
+                    status="interrupted",
+                    error="Cancelled while queued",
+                    updated_at=datetime.now(UTC),
+                )
+            )
+            await session.commit()
+            return result.rowcount != 0

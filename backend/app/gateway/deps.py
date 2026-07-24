@@ -381,6 +381,14 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
         # Start the lease heartbeat if enabled (multi-worker deployments).
         await app.state.run_manager.start_heartbeat()
 
+        # Every worker competes for durable FIFO queue heads. The RunStore
+        # claim is atomic, so exactly one worker owns each promoted run.
+        from app.gateway.services import launch_queued_run
+
+        await app.state.run_manager.start_queue_dispatcher(
+            lambda record: launch_queued_run(record, app=app)
+        )
+
         try:
             yield
         finally:
