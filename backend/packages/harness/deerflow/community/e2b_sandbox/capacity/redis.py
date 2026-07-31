@@ -34,6 +34,7 @@ local function mark_present(sandbox_id)
     return true
 end
 
+local META_FIELD_COUNT = 3
 local operation = ARGV[1]
 local hard_limit = ARGV[2]
 local state = redis.call('HGET', KEYS[1], 'meta:state')
@@ -57,7 +58,7 @@ if operation == 'reserve' then
     if redis.call('HEXISTS', KEYS[1], field) == 1 then
         return 'GRANTED'
     end
-    if redis.call('HLEN', KEYS[1]) - 3 >= tonumber(hard_limit) then
+    if redis.call('HLEN', KEYS[1]) - META_FIELD_COUNT >= tonumber(hard_limit) then
         return 'FULL'
     end
     redis.call('HSET', KEYS[1], field, tostring(now_ms()))
